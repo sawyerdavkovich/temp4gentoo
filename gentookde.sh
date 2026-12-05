@@ -2,241 +2,202 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-# ============================================================
-# Gentoo KDE Plasma 6 - IN-PLACE INSTALLER
-# Existing Gentoo amd64 + OpenRC installation
-#
-# DOES NOT:
-#   - Partition or format disks
-#   - Install Stage 3
-#   - Replace the kernel
-#   - Modify GRUB or /etc/fstab
-#   - Replace make.conf
-#   - Force unstable package keywords
-#   - Change the Gentoo profile
-# ============================================================
+# Gentoo KDE full installation - existing system only
+# Supports amd64, OpenRC or systemd.
+# Never partitions disks, formats filesystems, or replaces kernels.
 
-bail() {
-    echo "ERROR: $*" >&2
-    exit 1
-}
+die() { echo "ERROR: $*" >&2; exit 1; }
+trap 'echo "INSTALLATION FAILED at line $LINENO. Check the output above." >&2' ERR
 
-confirm() {
-    local answer
-    read -r -p "$1 [y/N]: " answer
-    [[ "${answer,,}" == "y" ]]
-}
+[[ $EUID -eq 0 ]] || die "Run with: sudo bash gentookde.sh"
 
-[[ $EUID -eq 0 ]] || bail "Run this script as root."
+for cmd in emerge eselect portageq tar date; do
+    command -v "$cmd" >/dev/null || die "Missing command: $cmd"
+done
 
-command -v emerge >/dev/null || bail "Portage/emerge not found."
-command -v rc-update >/dev/null || bail "OpenRC not found."
-command -v eselect >/dev/null || bail "eselect not found."
+ARCH=$(portageq envvar ARCH)
+[[ "$ARCH" == amd64 ]] || die "This script expects amd64."
 
+PID1=$(ps -p 1 -o comm= | xargs)
+case "$PID1" in
+    systemd) INIT=systemd ;;
+    openrc-init|init) INIT=openrc ;;
+    *) die "Unrecognized init system: $PID1" ;;
+esac
+
+echo "======================================"
+echo "       GENTOO KDE FULL INSTALLER"
+echo "======================================"
+echo "Architecture: $ARCH"
+echo "Init system: $INIT"
 echo
-echo "============================================"
-echo "     GENTOO KDE PLASMA INSTALLER"
-echo "============================================"
-echo
-echo "This installer modifies your EXISTING system."
-echo "It will not reinstall Gentoo or touch partitions."
+echo "This is an in-place installation."
+echo "No disk formatting or partitioning."
+echo "No kernel or bootloader replacement."
 echo
 
-# Architecture check
-ARCH=$(portageq envvar ARCH 2>/dev/null || echo unknown)
-[[ "$ARCH" == "amd64" ]] || bail "Expected amd64, found $ARCH."
+# Check network
+getent hosts distfiles.gentoo.org >/dev/null ||
+    die "Network/DNS unavailable. Fix networking first."
 
-# Init system check
-if [[ -d /run/systemd/system ]]; then
-    bail "This script is for OpenRC, not systemd."
-fi
+# Backup
+BACKUP="/root/gentoo-pre-kde-$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BACKUP"
 
-# Network check
-echo "Checking network connectivity..."
+echo "Creating configuration backup: $BACKUP"
 
-if ! getent hosts distfiles.gentoo.org >/dev/null 2>&1; then
-    bail "DNS/network unavailable. Fix networking before installing KDE."
-fi
-
-echo "Network check passed."
-
-# Show existing profile
-echo
-echo "Current Gentoo profile:"
-eselect profile show || true
-
-echo
-echo "Current Portage configuration:"
-echo "VIDEO_CARDS: $(portageq envvar VIDEO_CARDS)"
-echo "USE: $(portageq envvar USE)"
-echo
-
-echo "IMPORTANT:"
-echo "This installer will NOT change your profile or USE flags."
-echo "Make sure your graphics drivers and desktop profile are appropriate."
-echo
-
-# KDE applications selection
-echo "KDE Plasma: full desktop environment"
-echo "KDE Gear: additional collection of KDE applications"
-echo
-
-if confirm "Install the COMPLETE KDE Gear application collection too?"; then
-    INSTALL_GEAR=true
-else
-    INSTALL_GEAR=false
-fi
-
-echo
-echo "Packages selected:"
-echo "  - kde-plasma/plasma-meta"
-echo "  - gui-libs/display-manager-init"
-echo "  - net-misc/networkmanager"
-echo "  - media-video/pipewire"
-echo "  - media-video/wireplumber"
-
-if [[ "$INSTALL_GEAR" == true ]]; then
-    echo "  - kde-apps/kde-apps-meta"
-fi
-
-echo
-
-confirm "Proceed with the KDE installation?" || bail "Cancelled."
-
-# Backup existing display manager configuration
-BACKUP_DIR="/root/kde-install-backup-$(date +%Y%m%d-%H%M%S)"
-
-mkdir -p "$BACKUP_DIR"
-
-for file in \
-    /etc/conf.d/display-manager \
-    /etc/portage/make.conf \
-    /etc/portage/package.use \
-    /etc/portage/package.accept_keywords
+for item in portage conf.d fstab hostname locale.conf \
+            resolv.conf make.conf
 do
-    if [[ -e "$file" ]]; then
-        cp -a "$file" "$BACKUP_DIR/"
+    if [[ -e "/etc/$item" || -L "/etc/$item" ]]; then
+        cp -a "/etc/$item" "$BACKUP/"
     fi
 done
 
-echo
-echo "Configuration backup: $BACKUP_DIR"
+# Record current profile
+eselect profile show | tee "$BACKUP/profile-before.txt"
 
-# Build package list
-PACKAGES=(
-    kde-plasma/plasma-meta
-    gui-libs/display-manager-init
-    net-misc/networkmanager
-    media-video/pipewire
+# Sync repositories
+echo
+echo "Synchronizing Gentoo repositories..."
+emerge --sync
+
+# Find matching Plasma profile
+echo
+echo "Finding matching Plasma profile..."
+
+PROFILE_LIST=$(eselect profile list)
+
+if [[ "$INIT" == systemd ]]; then
+    PROFILE_LINE=$(printf '%s\n' "$PROFILE_LIST" |
+        grep -E '/desktop/plasma/systemd([[:space:]]|$)' |
+        head -n1 || true)
+else
+    PROFILE_LINE=$(printf '%s\n' "$PROFILE_LIST" |
+        grep -E '/desktop/plasma([[:space:]]|$)' |
+        grep -v '/systemd' |
+        head -n1 || true)
+fi
+
+[[ -n "$PROFILE_LINE" ]] ||
+    die "Matching Plasma profile not found. Inspect eselect profile list."
+
+PROFILE_NUMBER=$(echo "$PROFILE_LINE" |
+    sed -E 's/^[[:space:]]*\[([0-9]+)\].*/\1/')
+
+echo "Selected profile:"
+echo "$PROFILE_LINE"
+
+# Confirm before modifying the profile
+echo
+echo "The installer will:"
+echo "  1. Switch to the Plasma desktop profile"
+echo "  2. Rebuild affected @world packages"
+echo "  3. Install complete KDE Plasma"
+echo "  4. Install KDE Gear applications"
+echo "  5. Install PipeWire and WirePlumber"
+echo "  6. Install NetworkManager"
+echo "  7. Configure login and system services"
+echo
+echo "Configuration backup: $BACKUP"
+
+read -r -p "Type INSTALL to proceed: " ANSWER
+[[ "$ANSWER" == INSTALL ]] || die "Cancelled."
+
+# Profile switch
+echo
+echo "Switching Gentoo profile..."
+
+eselect profile set "$PROFILE_NUMBER"
+
+eselect profile show | tee "$BACKUP/profile-after.txt"
+
+# Rebuild world against new profile
+echo
+echo "Rebuilding @world for new profile..."
+
+emerge --verbose --update --deep --newuse \
+    --with-bdeps=y --ask=n @world
+
+# Install KDE and supporting applications
+echo
+echo "Installing KDE Plasma and KDE Gear..."
+
+emerge --verbose --ask=n \
+    kde-plasma/plasma-meta \
+    kde-apps/kde-apps-meta \
+    net-misc/networkmanager \
+    media-video/pipewire \
     media-video/wireplumber
-)
 
-if [[ "$INSTALL_GEAR" == true ]]; then
-    PACKAGES+=(kde-apps/kde-apps-meta)
-fi
+# Install OpenRC/systemd appropriate services
+if [[ "$INIT" == openrc ]]; then
+    echo
+    echo "Configuring OpenRC..."
 
-# Preview dependency resolution
-echo
-echo "============================================"
-echo "       PREVIEWING PACKAGE INSTALLATION"
-echo "============================================"
+    for service in dbus elogind NetworkManager display-manager; do
+        if [[ -f "/etc/init.d/$service" ]]; then
+            case "$service" in
+                elogind) rc-update add "$service" boot ;;
+                *) rc-update add "$service" default ;;
+            esac
+        else
+            echo "NOTICE: $service init script not found."
+        fi
+    done
 
-emerge --pretend --verbose --update --deep --newuse \
-    "${PACKAGES[@]}"
+    # Configure SDDM if display-manager-init is available
+    if [[ -f /etc/conf.d/display-manager ]]; then
+        cp -a /etc/conf.d/display-manager \
+            "$BACKUP/display-manager-before"
 
-echo
-confirm "Does the dependency plan look correct? Start installation?" ||
-    bail "Cancelled. No packages installed."
+        if grep -q '^DISPLAYMANAGER=' /etc/conf.d/display-manager; then
+            sed -i 's/^DISPLAYMANAGER=.*/DISPLAYMANAGER="sddm"/' \
+                /etc/conf.d/display-manager
+        else
+            echo 'DISPLAYMANAGER="sddm"' \
+                >> /etc/conf.d/display-manager
+        fi
+    fi
 
-# Actual installation
-echo
-echo "============================================"
-echo "       INSTALLING KDE"
-echo "============================================"
-
-emerge --ask --verbose --update --deep --newuse \
-    "${PACKAGES[@]}"
-
-echo
-echo "KDE packages installed successfully."
-
-# Configure D-Bus
-echo
-echo "Configuring D-Bus..."
-
-if [[ -f /etc/init.d/dbus ]]; then
-    rc-update add dbus default
 else
-    echo "WARNING: D-Bus OpenRC service not found."
+    echo
+    echo "Configuring systemd..."
+
+    systemctl enable NetworkManager
+    systemctl enable sddm
+    systemctl enable dbus
+    systemctl enable elogind 2>/dev/null || true
 fi
 
-# Configure NetworkManager
+# Environment
 echo
-echo "Configuring NetworkManager..."
+echo "Updating environment..."
+env-update
 
-if [[ -f /etc/init.d/NetworkManager ]]; then
-    rc-update add NetworkManager default
+# Final verification
+echo
+echo "======================================"
+echo "       INSTALLATION COMPLETE"
+echo "======================================"
+
+eselect profile show
+
+echo
+echo "Enabled services:"
+if [[ "$INIT" == openrc ]]; then
+    rc-update show
 else
-    echo "WARNING: NetworkManager OpenRC service not found."
+    systemctl list-unit-files --state=enabled
 fi
 
-# Configure display manager
 echo
-echo "Configuring SDDM..."
-
-if [[ ! -f /etc/init.d/display-manager ]]; then
-    bail "display-manager-init did not provide its OpenRC service."
-fi
-
-mkdir -p /etc/conf.d
-
-if [[ -f /etc/conf.d/display-manager ]]; then
-    cp -a /etc/conf.d/display-manager \
-        "$BACKUP_DIR/display-manager.before-kde"
-fi
-
-if grep -q '^DISPLAYMANAGER=' /etc/conf.d/display-manager 2>/dev/null; then
-    sed -i 's/^DISPLAYMANAGER=.*/DISPLAYMANAGER="sddm"/' \
-        /etc/conf.d/display-manager
-else
-    echo 'DISPLAYMANAGER="sddm"' >> /etc/conf.d/display-manager
-fi
-
-rc-update add display-manager default
-
-# Check elogind
-if [[ -f /etc/init.d/elogind ]]; then
-    rc-update add elogind boot
-fi
-
-# Final checks
+echo "Backup saved at: $BACKUP"
 echo
-echo "============================================"
-echo "       INSTALLATION FINISHED"
-echo "============================================"
-
+echo "Next steps:"
+echo "  1. Verify graphics driver and kernel DRM support."
+echo "  2. Check SDDM configuration."
+echo "  3. Reboot."
 echo
-echo "Installed KDE packages:"
-qlist -I kde-plasma 2>/dev/null || true
-
-echo
-echo "Enabled OpenRC services:"
-rc-update show default
-
-echo
-echo "Backup directory:"
-echo "$BACKUP_DIR"
-
-echo
-echo "NEXT STEPS:"
-echo "1. Check your graphics driver configuration."
-echo "2. Check that D-Bus and elogind are configured."
-echo "3. Check /etc/conf.d/display-manager."
-echo "4. Reboot when everything is ready."
-echo
-echo "Run:"
-echo "    reboot"
-echo
-echo "Select Plasma (Wayland) in SDDM."
-echo
-echo "============================================"
+echo "No automatic depclean was performed."
+echo "No existing kernel or bootloader was modified."
